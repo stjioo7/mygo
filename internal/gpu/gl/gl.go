@@ -89,6 +89,7 @@ const (
 	glColorAttachment0   = 0x8CE0
 	glFramebufferDone    = 0x8CD5
 	glFramebufferBinding = 0x8CA6
+	glViewportEnum       = 0x0BA2
 	glPackAlignment      = 0x0D05
 	glReadFramebuffer    = 0x8CA8
 	glDrawFramebuffer    = 0x8CA9
@@ -101,6 +102,7 @@ type texture struct {
 	// chroma is the texture of the chroma of a frame of video in NV12,
 	// whose luma tex is (scene.SurfaceNV12), or 0.
 	chroma    uint32
+	fb        uint32
 	w, h      int
 	gen, ver  uint64
 	lastFrame uint64
@@ -635,13 +637,17 @@ func (r *Renderer) planesTexture(img *scene.Image, s *scene.Surface) uintptr {
 }
 
 // elementTexture uploads the frame of video of a browser's video element
-// (the surface's Native) into the texture it returns, GPU to GPU.
+// (the surface's Native) or renders a Linux native video into the texture
+// it returns, GPU to GPU.
 func (r *Renderer) elementTexture(img *scene.Image, s *scene.Surface) uintptr {
 	t := r.images[img.ID()]
 	if t != nil && (t.chroma != 0 || t.w != img.W || t.h != img.H) {
 		glDeleteTextures(1, &t.tex)
 		if t.chroma != 0 {
 			glDeleteTextures(1, &t.chroma)
+		}
+		if t.fb != 0 {
+			glDeleteFramebuffers(1, &t.fb)
 		}
 		delete(r.images, img.ID())
 		t = nil
@@ -651,8 +657,7 @@ func (r *Renderer) elementTexture(img *scene.Image, s *scene.Surface) uintptr {
 		r.images[img.ID()] = t
 	}
 	if t.ver != img.Version() {
-		glBindTexture(glTexture2D, t.tex)
-		if !uploadElement(s.Native) {
+		if !uploadElementFBO(s.Native, &t.fb, t.tex, img.W, img.H) {
 			return 0
 		}
 		t.ver = img.Version()
@@ -685,6 +690,7 @@ func (r *Renderer) Render(s *scene.Scene) error {
 			return err
 		}
 	}
+	drainGLTasks()
 	if err := r.draw(s); err != nil {
 		return err
 	}
@@ -1367,6 +1373,9 @@ func (r *Renderer) Release() {
 		if t.chroma != 0 {
 			glDeleteTextures(1, &t.chroma)
 		}
+		if t.fb != 0 {
+			glDeleteFramebuffers(1, &t.fb)
+		}
 	}
 	for _, t := range r.canvases {
 		r.deleteCanvas(t)
@@ -1436,6 +1445,9 @@ func (r *Renderer) sweep() {
 			glDeleteTextures(1, &t.tex)
 			if t.chroma != 0 {
 				glDeleteTextures(1, &t.chroma)
+			}
+			if t.fb != 0 {
+				glDeleteFramebuffers(1, &t.fb)
 			}
 			delete(r.images, key)
 		}

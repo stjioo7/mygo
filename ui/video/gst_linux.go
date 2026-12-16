@@ -332,7 +332,7 @@ type gstFrame struct {
 	w, h    int
 }
 
-func newEngine(s source) (media.Engine, error) {
+func newGSTEngine(s source) (media.Engine, error) {
 	if err := loadGStreamer(); err != nil {
 		return nil, err
 	}

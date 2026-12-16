@@ -239,3 +239,6 @@ func infoLog(obj uint32, get func(uint32, uint32, *int32), read func(uint32, int
 
 // uploadElement is for browsers' video elements, which Android has none of.
 func uploadElement(uintptr) bool { return false }
+
+func uploadElementFBO(uintptr, *uint32, uint32, int, int) bool { return false }
+func drainGLTasks()                                            {}

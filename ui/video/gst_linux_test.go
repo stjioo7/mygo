@@ -48,7 +48,7 @@ func TestDownloadsOverHTTP(t *testing.T) {
 		{"Open", source{url: fileURL(path), path: path}, false},
 	} {
 		t.Run(v.name, func(t *testing.T) {
-			eng, err := newEngine(v.src)
+			eng, err := newGSTEngine(v.src)
 			if err != nil {
 				t.Skip(err)
 			}
@@ -101,7 +101,7 @@ func TestStaleDownloadBuffering(t *testing.T) {
 		http.ServeContent(w, r, "rgb.webm", time.Time{}, bytes.NewReader(rgbWebM))
 	}))
 	t.Cleanup(srv.Close)
-	eng, err := newEngine(source{url: srv.URL + "/rgb.webm"})
+	eng, err := newGSTEngine(source{url: srv.URL + "/rgb.webm"})
 	if err != nil {
 		t.Skip(err)
 	}

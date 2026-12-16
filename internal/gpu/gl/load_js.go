@@ -394,3 +394,10 @@ func uploadElement(native uintptr) bool {
 	call("texSubImage2D", glTexture2D, 0, 0, 0, glRGBA, glUnsignedByte, el)
 	return true
 }
+
+func uploadElementFBO(native uintptr, _ *uint32, tex uint32, _, _ int) bool {
+	glBindTexture(glTexture2D, tex)
+	return uploadElement(native)
+}
+
+func drainGLTasks() {}

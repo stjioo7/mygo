@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/egoist/mygo/internal/media"
 )
 
 // The functions of libepoxy and GL this package calls.
@@ -27,6 +29,24 @@ var (
 	gtkAreaContext     func(area uintptr) uintptr // gtk_gl_area_get_context
 	gtkAreaMakeCurrent func(area uintptr)         // gtk_gl_area_make_current
 	gtkAreaAttach      func(area uintptr)         // gtk_gl_area_attach_buffers
+
+	// Native GL/display bridge for embedded media renderers (libmpv).
+	libGLHandle            uintptr
+	libGLESHandle          uintptr
+	eglGetCurrentContextFn func() uintptr
+	eglGetProcAddressFn    func(name string) uintptr
+	glXGetProcAddressARBFn func(name string) uintptr
+	gdkDisplayGetDefaultFn func() uintptr
+	gdkWaylandDisplayType  func() uintptr
+	gdkWaylandWLDisplay    func(dpy uintptr) uintptr
+	gdkX11DisplayType      func() uintptr
+	gdkX11DisplayXDisplay  func(dpy uintptr) uintptr
+	gTypeIsA               func(obj, typ uintptr) bool
+	gIdleAddFullFn         func(priority int32, fn, data, notify uintptr) uint32
+	gMainContextIsOwnerFn  func(ctx uintptr) bool
+
+	lastGLArea   atomic.Uintptr
+	cbRunGLTasks uintptr
 
 	glGetString             func(name uint32) uintptr
 	glGetError              func() uint32
@@ -201,8 +221,135 @@ func load() error {
 			}
 			purego.RegisterFunc(f, sym)
 		}
+		initNativeGLBridge()
 	})
 	return errLoad
+}
+
+func initNativeGLBridge() {
+	if h, err := purego.Dlopen("libEGL.so.1", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err == nil && h != 0 {
+		if sym, err := purego.Dlsym(h, "eglGetCurrentContext"); err == nil && sym != 0 {
+			purego.RegisterFunc(&eglGetCurrentContextFn, sym)
+		}
+		if sym, err := purego.Dlsym(h, "eglGetProcAddress"); err == nil && sym != 0 {
+			purego.RegisterFunc(&eglGetProcAddressFn, sym)
+		}
+	}
+	if h, err := purego.Dlopen("libGL.so.1", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err == nil && h != 0 {
+		libGLHandle = h
+		if sym, err := purego.Dlsym(h, "glXGetProcAddressARB"); err == nil && sym != 0 {
+			purego.RegisterFunc(&glXGetProcAddressARBFn, sym)
+		}
+	}
+	if h, err := purego.Dlopen("libGLESv2.so.2", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err == nil && h != 0 {
+		libGLESHandle = h
+	}
+	bindDefault := func(f any, name string) {
+		if sym, err := purego.Dlsym(purego.RTLD_DEFAULT, name); err == nil && sym != 0 {
+			purego.RegisterFunc(f, sym)
+		}
+	}
+	bindDefault(&gdkDisplayGetDefaultFn, "gdk_display_get_default")
+	bindDefault(&gdkWaylandDisplayType, "gdk_wayland_display_get_type")
+	bindDefault(&gdkWaylandWLDisplay, "gdk_wayland_display_get_wl_display")
+	bindDefault(&gdkX11DisplayType, "gdk_x11_display_get_type")
+	bindDefault(&gdkX11DisplayXDisplay, "gdk_x11_display_get_xdisplay")
+	bindDefault(&gTypeIsA, "g_type_check_instance_is_a")
+	bindDefault(&gIdleAddFullFn, "g_idle_add_full")
+	bindDefault(&gMainContextIsOwnerFn, "g_main_context_is_owner")
+	cbRunGLTasks = purego.NewCallback(func(uintptr) uintptr {
+		if area := lastGLArea.Load(); area != 0 {
+			MakeAreaCurrent(area)
+		}
+		if hasContext() {
+			media.DrainGLTasks()
+			clearGLErrors()
+		}
+		return 0 // G_SOURCE_REMOVE
+	})
+	media.RegisterGLHost(glProcAddress, nativeGLDisplay, runOnMainGL)
+}
+
+func clearGLErrors() {
+	if glGetError == nil {
+		return
+	}
+	for range 16 {
+		if glGetError() == glNoError {
+			break
+		}
+	}
+}
+
+func glProcAddress(name string) uintptr {
+	if eglGetCurrentContextFn != nil && eglGetCurrentContextFn() != 0 && eglGetProcAddressFn != nil {
+		if p := eglGetProcAddressFn(name); p != 0 {
+			return p
+		}
+	} else if glXGetProcAddressARBFn != nil {
+		if p := glXGetProcAddressARBFn(name); p != 0 {
+			return p
+		}
+	}
+	if libGLHandle != 0 {
+		if sym, err := purego.Dlsym(libGLHandle, name); err == nil && sym != 0 {
+			return sym
+		}
+	}
+	if libGLESHandle != 0 {
+		if sym, err := purego.Dlsym(libGLESHandle, name); err == nil && sym != 0 {
+			return sym
+		}
+	}
+	if sym, err := purego.Dlsym(purego.RTLD_DEFAULT, name); err == nil && sym != 0 {
+		return sym
+	}
+	return 0
+}
+
+func nativeGLDisplay() (media.GLDisplayKind, uintptr) {
+	if gdkDisplayGetDefaultFn == nil || gTypeIsA == nil {
+		return media.GLDisplayNone, 0
+	}
+	dpy := gdkDisplayGetDefaultFn()
+	if dpy == 0 {
+		return media.GLDisplayNone, 0
+	}
+	if gdkWaylandDisplayType != nil && gdkWaylandWLDisplay != nil && gTypeIsA(dpy, gdkWaylandDisplayType()) {
+		if wl := gdkWaylandWLDisplay(dpy); wl != 0 {
+			return media.GLDisplayWayland, wl
+		}
+	}
+	if gdkX11DisplayType != nil && gdkX11DisplayXDisplay != nil && gTypeIsA(dpy, gdkX11DisplayType()) {
+		if x11 := gdkX11DisplayXDisplay(dpy); x11 != 0 {
+			return media.GLDisplayX11, x11
+		}
+	}
+	return media.GLDisplayNone, 0
+}
+
+func runOnMainGL(fn func()) {
+	if fn == nil {
+		return
+	}
+	if gMainContextIsOwnerFn != nil && gMainContextIsOwnerFn(0) {
+		if hasContext() {
+			fn()
+			clearGLErrors()
+			return
+		}
+		if area := lastGLArea.Load(); area != 0 && MakeAreaCurrent(area) {
+			fn()
+			clearGLErrors()
+			return
+		}
+		media.EnqueueGLTask(fn)
+		return
+	}
+	media.EnqueueGLTask(fn)
+	if lastGLArea.Load() != 0 && gIdleAddFullFn != nil && cbRunGLTasks != 0 {
+		gIdleAddFullFn(0, cbRunGLTasks, 0, 0)
+	}
 }
 
 // direct calls the GL functions a frame calls for each batch with
@@ -278,6 +425,9 @@ func direct(lib uintptr) {
 func MakeAreaCurrent(area uintptr) bool {
 	if load() != nil {
 		return false
+	}
+	if area != 0 {
+		lastGLArea.Store(area)
 	}
 	if area == 0 || gdkClearCurrent == nil || currentGDKContext == nil {
 		return hasContext()
@@ -364,3 +514,39 @@ func infoLog(obj uint32, get func(uint32, uint32, *int32), read func(uint32, int
 
 // uploadElement is for browsers' video elements, which Linux has none of.
 func uploadElement(uintptr) bool { return false }
+
+func uploadElementFBO(native uintptr, fb *uint32, tex uint32, w, h int) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	var prevFB int32
+	var prevVP [4]int32
+	glGetIntegerv(glFramebufferBinding, &prevFB)
+	glGetIntegerv(glViewportEnum, &prevVP[0])
+	if *fb == 0 {
+		glGenFramebuffers(1, fb)
+		glBindFramebuffer(glFramebuffer, *fb)
+		glFramebufferTexture2D(glFramebuffer, glColorAttachment0, glTexture2D, tex, 0)
+		if glCheckFramebufferState(glFramebuffer) != glFramebufferDone {
+			glBindFramebuffer(glFramebuffer, uint32(prevFB))
+			glDeleteFramebuffers(1, fb)
+			*fb = 0
+			return false
+		}
+	}
+	ok := media.RenderNative(native, currentContext(), *fb, w, h)
+	glBindVertexArray(0)
+	glUseProgram(0)
+	glBindBuffer(glArrayBuffer, 0)
+	glBindTexture(glTexture2D, 0)
+	glBindFramebuffer(glFramebuffer, uint32(prevFB))
+	glViewport(prevVP[0], prevVP[1], prevVP[2], prevVP[3])
+	glActiveTexture(glTexture0)
+	clearGLErrors()
+	return ok
+}
+
+func drainGLTasks() {
+	media.DrainGLTasks()
+	clearGLErrors()
+}
